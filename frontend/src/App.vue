@@ -51,6 +51,7 @@ const createWelcomeDialogue = () => [
 ]
 
 const dialogue = ref(createWelcomeDialogue())
+const isDialogueTyping = ref(false)
 
 const HISTORY_WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 const HISTORY_THEMES = {
@@ -127,6 +128,13 @@ let radarChart = null
 let resizeObserver = null
 let resizeFrame = 0
 let activeController = null
+let dialoguePlaybackToken = 0
+let dialogueFrame = 0
+let dialogueDelayTimer = 0
+let dialogueMessageResolve = null
+let dialogueDelayResolve = null
+let dialoguePlaybackResolve = null
+let dialoguePlaybackMessages = []
 
 const dominantEmotion = computed(() =>
   emotionData.reduce((current, item) =>
@@ -798,6 +806,140 @@ const scrollChatToBottom = async () => {
   })
 }
 
+const scrollChatToLatest = () => {
+  const chatList = chatListRef.value
+
+  if (chatList) {
+    chatList.scrollTop = chatList.scrollHeight
+  }
+}
+
+const stopDialoguePlayback = () => {
+  dialoguePlaybackToken += 1
+
+  if (dialogueFrame) {
+    cancelAnimationFrame(dialogueFrame)
+    dialogueFrame = 0
+  }
+
+  if (dialogueDelayTimer) {
+    clearTimeout(dialogueDelayTimer)
+    dialogueDelayTimer = 0
+  }
+
+  dialogueMessageResolve?.()
+  dialogueDelayResolve?.()
+  dialoguePlaybackResolve?.()
+  dialogueMessageResolve = null
+  dialogueDelayResolve = null
+  dialoguePlaybackResolve = null
+  dialoguePlaybackMessages = []
+  isDialogueTyping.value = false
+}
+
+const skipDialogueTyping = () => {
+  if (!isDialogueTyping.value) return
+
+  dialogue.value = dialoguePlaybackMessages.map((message) => ({
+    role: message.role,
+    content: message.content,
+  }))
+  stopDialoguePlayback()
+  scrollChatToLatest()
+}
+
+const playDialogue = (messages) => {
+  stopDialoguePlayback()
+
+  const token = ++dialoguePlaybackToken
+  dialoguePlaybackMessages = messages.map((message) => ({ ...message }))
+  dialogue.value = []
+  isDialogueTyping.value = true
+
+  return new Promise((resolvePlayback) => {
+    dialoguePlaybackResolve = resolvePlayback
+
+    const playMessage = async (message) => {
+      if (token !== dialoguePlaybackToken) return
+
+      const displayMessage = {
+        role: message.role,
+        content: '',
+        isTyping: true,
+      }
+      dialogue.value.push(displayMessage)
+      const target = dialogue.value[dialogue.value.length - 1]
+      const characters = Array.from(message.content)
+
+      await new Promise((resolveMessage) => {
+        dialogueMessageResolve = resolveMessage
+        let displayedCount = 0
+        let nextCharacterAt = performance.now() + 55
+
+        const draw = (now) => {
+          if (token !== dialoguePlaybackToken) {
+            dialogueMessageResolve = null
+            resolveMessage()
+            return
+          }
+
+          if (now >= nextCharacterAt && displayedCount < characters.length) {
+            const character = characters[displayedCount]
+            displayedCount += 1
+            target.content = characters.slice(0, displayedCount).join('')
+            scrollChatToLatest()
+
+            const pause =
+              /[，。！？；：,.!?]/.test(character)
+                ? 180
+                : character === '\n'
+                  ? 105
+                  : 55
+            nextCharacterAt = now + pause
+          }
+
+          if (displayedCount >= characters.length) {
+            target.content = message.content
+            target.isTyping = false
+            dialogueFrame = 0
+            dialogueMessageResolve = null
+            resolveMessage()
+            return
+          }
+
+          dialogueFrame = requestAnimationFrame(draw)
+        }
+
+        dialogueFrame = requestAnimationFrame(draw)
+      })
+
+      if (token !== dialoguePlaybackToken) return
+
+      await new Promise((resolveDelay) => {
+        dialogueDelayResolve = resolveDelay
+        dialogueDelayTimer = setTimeout(() => {
+          dialogueDelayTimer = 0
+          dialogueDelayResolve = null
+          resolveDelay()
+        }, 320)
+      })
+    }
+
+    const runPlayback = async () => {
+      for (const message of dialoguePlaybackMessages) {
+        await playMessage(message)
+        if (token !== dialoguePlaybackToken) return
+      }
+
+      isDialogueTyping.value = false
+      dialoguePlaybackResolve = null
+      resolvePlayback()
+    }
+
+    void runPlayback()
+  })
+}
+
 const startCompanion = async () => {
   if (isLoading.value) return
 
@@ -839,7 +981,7 @@ const startCompanion = async () => {
     const result = normalizeModelResult(payload)
 
     updateRadarChart(result.emotions)
-    dialogue.value = result.dialogue
+    const dialoguePlayback = playDialogue(result.dialogue)
     await scrollChatToBottom()
 
     try {
@@ -857,6 +999,8 @@ const startCompanion = async () => {
     } catch (storageError) {
       console.error('历史记录保存失败：', storageError)
     }
+
+    await dialoguePlayback
   } catch (error) {
     if (error?.name === 'AbortError') return
 
@@ -899,6 +1043,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   activeController?.abort()
+  stopDialoguePlayback()
   resizeObserver?.disconnect()
   window.removeEventListener('resize', resizeRadar)
   window.removeEventListener('keydown', handleHistoryKeydown)
@@ -1108,10 +1253,9 @@ onBeforeUnmount(() => {
           >
             <article
               v-for="(message, index) in dialogue"
-              :key="`${message.role}-${index}-${message.content}`"
-              class="chat-message flex items-start gap-3"
+              :key="`${message.role}-${index}`"
+              class="flex items-start gap-3"
               :class="message.role === 'logic' ? 'flex-row-reverse' : ''"
-              :style="{ animationDelay: `${index * 90}ms` }"
             >
               <div
                 class="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-[1rem] border-2 border-white/90 text-sm font-bold shadow-md"
@@ -1149,20 +1293,42 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div
-                  class="border px-4 py-3 text-sm leading-6 text-slate-600 shadow-sm backdrop-blur"
+                  class="whitespace-pre-wrap border px-4 py-3 text-sm leading-6 text-slate-600 shadow-sm backdrop-blur"
                   :class="
                     message.role === 'feel'
                       ? 'rounded-[0.35rem_1.15rem_1.15rem_1.15rem] border-white/85 bg-white/65'
                       : 'rounded-[1.15rem_0.35rem_1.15rem_1.15rem] border-sky-100/90 bg-sky-50/70'
                   "
+                  @click="message.isTyping && skipDialogueTyping()"
                 >
-                  {{ message.content }}
+                  <span
+                    v-if="message.isTyping && !message.content"
+                    class="text-slate-400"
+                  >
+                    正在输入…
+                  </span>
+                  <span v-else>{{ message.content }}</span>
                 </div>
               </div>
             </article>
 
             <div
-              v-if="isLoading"
+              v-if="isDialogueTyping"
+              class="flex items-center justify-between gap-3 rounded-2xl border border-white/70 bg-white/35 px-4 py-3 text-xs text-violet-600 backdrop-blur"
+              role="status"
+            >
+              <span>伙伴正在输入…</span>
+              <button
+                type="button"
+                class="rounded-full border border-violet-200/80 bg-white/60 px-2.5 py-1 text-[10px] font-semibold text-violet-600 transition hover:bg-white/90"
+                @click.stop="skipDialogueTyping"
+              >
+                跳过打字
+              </button>
+            </div>
+
+            <div
+              v-else-if="isLoading"
               class="flex items-center gap-3 rounded-2xl border border-white/70 bg-white/35 px-4 py-3 text-xs text-violet-600 backdrop-blur"
               role="status"
             >
@@ -1496,7 +1662,7 @@ onBeforeUnmount(() => {
                   <div class="mt-3 space-y-3">
                     <article
                       v-for="(message, index) in selectedHistoryRecord.dialogue"
-                      :key="`${message.role}-${index}-${message.content}`"
+                      :key="`${message.role}-${index}`"
                       class="flex items-start gap-2.5"
                       :class="message.role === 'logic' ? 'flex-row-reverse' : ''"
                     >
@@ -1742,10 +1908,6 @@ onBeforeUnmount(() => {
   animation: radar-scan 9s linear infinite;
 }
 
-.chat-message {
-  animation: chat-message-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
 .chat-list {
   scrollbar-color: rgba(139, 92, 246, 0.28) transparent;
   scrollbar-width: thin;
@@ -1785,20 +1947,8 @@ onBeforeUnmount(() => {
   }
 }
 
-@keyframes chat-message-in {
-  from {
-    opacity: 0;
-    transform: translateY(12px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .radar-scan,
-  .chat-message,
   .history-backdrop,
   .history-modal-panel {
     animation: none;
